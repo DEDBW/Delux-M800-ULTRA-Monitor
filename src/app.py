@@ -46,13 +46,16 @@ class DeluxBatteryApp:
             on_autostart_toggled=self.on_autostart_toggled,
         )
 
-        # Инициализация трея
+        # Инициализация трея (до первого опроса отображаются нейтральные черточки)
         self.tray = TrayIconManager(
             on_show_gui=self.show_gui,
             on_refresh=self.trigger_refresh,
             on_toggle_autostart=self.toggle_autostart,
             is_autostart_fn=self.config_manager.is_autostart_enabled,
             on_exit=self.exit_app,
+            initial_percentage=0,
+            initial_is_charging=False,
+            initial_is_connected=False,
         )
 
     def trigger_refresh(self):
@@ -96,6 +99,7 @@ class DeluxBatteryApp:
     def _polling_loop(self):
         """Фоновый цикл опроса батареи мыши."""
         while self._running:
+            status = None
             try:
                 status = self.reader.read_battery_status()
 
@@ -126,8 +130,14 @@ class DeluxBatteryApp:
             except Exception as e:
                 print(f"[App] Ошибка в цикле опроса: {e}")
 
-            # Ожидание следующего интервала или принудительного обновления
-            interval = max(5, self.config.poll_interval_seconds)
+            # Ожидание следующего интервала или принудительного обновления:
+            # Если мышь не подключена или процент 0 (при старте ПК или мышь уснула),
+            # опрашиваем с коротким интервалом (2 сек), чтобы моментально подхватить заряд.
+            if status and status.is_connected and status.percentage > 0:
+                interval = max(5, self.config.poll_interval_seconds)
+            else:
+                interval = 2
+
             self._refresh_event.wait(timeout=interval)
             self._refresh_event.clear()
 
@@ -166,7 +176,8 @@ class DeluxBatteryApp:
         self._refresh_event.set()
         self.tray.stop()
         try:
-            self.gui.destroy()
+            self.gui.after(0, self.gui.quit)
+            self.gui.after(10, self.gui.destroy)
         except Exception:
             pass
         sys.exit(0)

@@ -1,5 +1,6 @@
 """
 Модуль системного трея с динамической генерацией иконки заряда.
+Отображает крупные, легко читаемые цифры процента заряда прямо на значке в трее Windows.
 """
 
 from typing import Callable, Optional
@@ -14,92 +15,95 @@ def create_battery_image(
     size: int = 64,
 ) -> Image.Image:
     """
-    Динамическая генерация иконки батареи 64x64 для системного трея.
+    Динамическая генерация иконки для системного трея.
+    Рисует крупные, четкие цифры процентов и индикатор уровня заряда,
+    отлично видимые на любой теме Windows (светлой и темной).
     """
-    img = Image.new("RGBA", (size, size), (0, 0, 0, 0))
-    draw = ImageDraw.Draw(img)
+    canvas = Image.new("RGBA", (size, size), (0, 0, 0, 0))
+    draw = ImageDraw.Draw(canvas)
 
     if not is_connected:
         # Иконка "Отключено / Спит"
-        # Контур батарейки
-        draw.rounded_rectangle([8, 16, 52, 48], radius=6, outline=(160, 160, 160, 255), width=3)
-        draw.rounded_rectangle([52, 26, 56, 38], radius=2, fill=(160, 160, 160, 255))
-        # Вопросительный знак или крестик
-        draw.line([24, 24, 36, 40], fill=(220, 80, 80, 255), width=3)
-        draw.line([36, 24, 24, 40], fill=(220, 80, 80, 255), width=3)
-        return img
-
-    # Определение цвета
-    if is_charging:
-        fill_color = (0, 206, 209, 255)  # Бирюзовый для зарядки
-        border_color = (255, 255, 255, 255)
-    elif percentage > 40:
-        fill_color = (46, 213, 115, 255)  # Зеленый
-        border_color = (255, 255, 255, 255)
-    elif percentage > 20:
-        fill_color = (255, 165, 2, 255)  # Оранжевый / желтый
-        border_color = (255, 255, 255, 255)
-    else:
-        fill_color = (255, 71, 87, 255)  # Красный
-        border_color = (255, 255, 255, 255)
-
-    # Внешний контур батарейки (горизонтальная)
-    # Тело батарейки: [4, 14, 52, 50]
-    draw.rounded_rectangle([4, 14, 52, 50], radius=8, outline=border_color, width=4)
-    # Плюсовой контакт: [53, 24, 58, 40]
-    draw.rounded_rectangle([53, 25, 59, 39], radius=2, fill=border_color)
-
-    # Внутреннее заполнение
-    inner_left = 9
-    inner_top = 19
-    inner_right_max = 47
-    inner_bottom = 45
-
-    max_width = inner_right_max - inner_left
-    fill_width = int(max_width * (max(5, min(100, percentage)) / 100.0))
-    current_right = inner_left + fill_width
-
-    draw.rounded_rectangle(
-        [inner_left, inner_top, current_right, inner_bottom],
-        radius=4,
-        fill=fill_color,
-    )
-
-    # Если заряжается — рисуем символ молнии по центру
-    if is_charging:
-        # Молния
-        pts = [
-            (32, 10),
-            (22, 34),
-            (30, 34),
-            (26, 54),
-            (42, 30),
-            (34, 30),
-            (38, 10),
-        ]
-        draw.polygon(pts, fill=(255, 255, 255, 255), outline=(0, 0, 0, 200))
-    else:
-        # Текстовое число процента внутри или поверх (жирный шрифт)
-        text = str(percentage)
         try:
-            # Пробуем стандартный шрифт Windows
-            font = ImageFont.truetype("arialbd.ttf", 20)
+            font = ImageFont.truetype("arialbd.ttf", 38)
         except Exception:
             font = ImageFont.load_default()
-
+        text = "--"
         bbox = draw.textbbox((0, 0), text, font=font)
         tw = bbox[2] - bbox[0]
         th = bbox[3] - bbox[1]
+        tx = (size - tw) // 2
+        ty = (size - th) // 2 - 4
+        draw.text(
+            (tx, ty),
+            text,
+            font=font,
+            fill=(180, 185, 195, 255),
+            stroke_width=3,
+            stroke_fill=(0, 0, 0, 255),
+        )
+        return canvas.resize((32, 32), Image.Resampling.LANCZOS)
 
-        tx = 4 + (48 - tw) // 2
-        ty = 14 + (36 - th) // 2 - 2
+    # Определение цветовой гаммы
+    if is_charging:
+        color = (0, 225, 255, 255)      # Яркий бирюзовый (зарядка)
+    elif percentage > 40:
+        color = (65, 235, 100, 255)     # Сочный зеленый
+    elif percentage > 20:
+        color = (255, 175, 25, 255)     # Оранжево-желтый
+    else:
+        color = (255, 65, 80, 255)      # Тревожный красный
 
-        # Тень текста
-        draw.text((tx + 1, ty + 1), text, font=font, fill=(0, 0, 0, 240))
-        draw.text((tx - 1, ty - 1), text, font=font, fill=(0, 0, 0, 240))
-        draw.text((tx, ty), text, font=font, fill=(255, 255, 255, 255))
+    text = str(max(0, min(100, percentage)))
 
-    return img
+    # Выбор шрифта и размера под количество цифр
+    try:
+        if len(text) >= 3:
+            font = ImageFont.truetype("ARIALNB.TTF", 44)
+        elif len(text) == 2:
+            font = ImageFont.truetype("arialbd.ttf", 48)
+        else:
+            font = ImageFont.truetype("arialbd.ttf", 52)
+    except Exception:
+        try:
+            font = ImageFont.truetype("arialbd.ttf", 38 if len(text) >= 3 else 46)
+        except Exception:
+            font = ImageFont.load_default()
+
+    bbox = draw.textbbox((0, 0), text, font=font)
+    tw = bbox[2] - bbox[0]
+    th = bbox[3] - bbox[1]
+
+    tx = (size - tw) // 2
+    ty = (size - th) // 2 - 4
+
+    # Если мышь заряжается — сдвигаем текст немного влево и рисуем молнию справа вверху
+    if is_charging:
+        tx = max(0, tx - 5)
+        # Значок молнии
+        bolt_pts = [
+            (54, 4),
+            (43, 22),
+            (50, 22),
+            (45, 38),
+            (61, 18),
+            (53, 18),
+            (57, 4),
+        ]
+        draw.polygon(bolt_pts, fill=(255, 255, 255, 255), outline=(0, 0, 0, 255))
+
+    # Рисуем крупные цифры с жирным черным контуром для отличной видимости на любом фоне
+    draw.text(
+        (tx, ty),
+        text,
+        font=font,
+        fill=color,
+        stroke_width=4,
+        stroke_fill=(0, 0, 0, 255),
+    )
+
+    # Сглаживание и масштабирование в стандартный размер трея 32x32
+    return canvas.resize((32, 32), Image.Resampling.LANCZOS)
 
 
 class TrayIconManager:
@@ -112,6 +116,9 @@ class TrayIconManager:
         on_toggle_autostart: Callable[[], None],
         is_autostart_fn: Callable[[], bool],
         on_exit: Callable[[], None],
+        initial_percentage: int = 0,
+        initial_is_charging: bool = False,
+        initial_is_connected: bool = False,
     ):
         self.on_show_gui = on_show_gui
         self.on_refresh = on_refresh
@@ -119,9 +126,9 @@ class TrayIconManager:
         self.is_autostart_fn = is_autostart_fn
         self.on_exit = on_exit
 
-        self.current_percentage = 0
-        self.is_charging = False
-        self.is_connected = False
+        self.current_percentage = initial_percentage
+        self.is_charging = initial_is_charging
+        self.is_connected = initial_is_connected
 
         self.icon: Optional[pystray.Icon] = None
 
@@ -137,6 +144,7 @@ class TrayIconManager:
         return pystray.Menu(
             pystray.MenuItem(status_text, lambda: None, enabled=False),
             pystray.Menu.SEPARATOR,
+            pystray.MenuItem("Обновить", self.on_refresh),
             pystray.MenuItem("Открыть настройки", self.on_show_gui, default=True),
             pystray.MenuItem(
                 "Автозапуск с Windows",
@@ -161,11 +169,11 @@ class TrayIconManager:
         if not self.icon:
             return
 
-        # Обновляем картинку
+        # Обновляем картинку значка
         new_img = create_battery_image(percentage, is_charging, is_connected)
         self.icon.icon = new_img
 
-        # Обновляем подсказку (tooltip)
+        # Обновляем всплывающую подсказку (tooltip при наведении)
         if is_connected:
             charge_str = " (Заряжается)" if is_charging else ""
             self.icon.title = f"Delux M800 Ultra: {percentage}%{charge_str}"
@@ -177,11 +185,18 @@ class TrayIconManager:
 
     def start(self):
         """Запуск иконки в трее."""
-        initial_img = create_battery_image(89, False, True)
+        initial_img = create_battery_image(
+            self.current_percentage, self.is_charging, self.is_connected
+        )
+        title = (
+            f"Delux M800 Ultra: {self.current_percentage}%"
+            if self.is_connected
+            else "Delux M800 Ultra Battery Monitor"
+        )
         self.icon = pystray.Icon(
             name="DeluxBatteryMonitor",
             icon=initial_img,
-            title="Delux M800 Ultra Battery Monitor",
+            title=title,
             menu=self._build_menu(),
         )
         self.icon.run()
@@ -194,8 +209,8 @@ class TrayIconManager:
 
 if __name__ == "__main__":
     # Тест генерации картинок
-    img_89 = create_battery_image(89, False, True)
-    img_89.save("test_icon_89.png")
+    img_91 = create_battery_image(91, False, True)
+    img_91.save("test_icon_91.png")
     img_chg = create_battery_image(50, True, True)
     img_chg.save("test_icon_chg.png")
     img_low = create_battery_image(15, False, True)
