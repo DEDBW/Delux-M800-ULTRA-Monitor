@@ -3,7 +3,8 @@
 Отображает крупные, легко читаемые цифры процента заряда прямо на значке в трее Windows.
 """
 
-from typing import Callable, Optional
+import threading
+from typing import Callable, Optional, Tuple
 from PIL import Image, ImageDraw, ImageFont
 import pystray
 
@@ -16,14 +17,13 @@ def create_battery_image(
 ) -> Image.Image:
     """
     Динамическая генерация иконки для системного трея.
-    Рисует крупные, четкие цифры процентов и индикатор уровня заряда,
-    отлично видимые на любой теме Windows (светлой и темной).
+    Рисует крупные, четкие цифры процентов, отлично видимые на любой теме Windows.
     """
     canvas = Image.new("RGBA", (size, size), (0, 0, 0, 0))
     draw = ImageDraw.Draw(canvas)
 
     if not is_connected:
-        # Иконка "Отключено / Спит"
+        # Иконка "Отключено / Ожидание"
         try:
             font = ImageFont.truetype("arialbd.ttf", 38)
         except Exception:
@@ -80,7 +80,6 @@ def create_battery_image(
     # Если мышь заряжается — сдвигаем текст немного влево и рисуем молнию справа вверху
     if is_charging:
         tx = max(0, tx - 5)
-        # Значок молнии
         bolt_pts = [
             (54, 4),
             (43, 22),
@@ -129,8 +128,23 @@ class TrayIconManager:
         self.current_percentage = initial_percentage
         self.is_charging = initial_is_charging
         self.is_connected = initial_is_connected
+        self.is_sleeping = False
 
+        self._lock = threading.Lock()
+        self._ready = False
+        self._last_rendered_state: Optional[Tuple[int, bool, bool, bool]] = None
         self.icon: Optional[pystray.Icon] = None
+
+    def _build_title(self) -> str:
+        """Формирование текста всплывающей подсказки (tooltip)."""
+        if self.is_connected:
+            suffix = ""
+            if self.is_charging:
+                suffix = " (Заряжается)"
+            elif self.is_sleeping:
+                suffix = " (Спит)"
+            return f"Delux M800 Ultra: {self.current_percentage}%{suffix}"
+        return "Delux M800 Ultra: Не подключено"
 
     def _build_menu(self) -> pystray.Menu:
         """Создание контекстного меню трея."""
@@ -138,6 +152,8 @@ class TrayIconManager:
             status_text = f"Delux M800 Ultra: {self.current_percentage}%"
             if self.is_charging:
                 status_text += " (Заряжается)"
+            elif self.is_sleeping:
+                status_text += " (Спит)"
         else:
             status_text = "Delux M800 Ultra: Не подключено"
 
@@ -155,56 +171,77 @@ class TrayIconManager:
             pystray.MenuItem("Выход", self.on_exit),
         )
 
+    def _apply_to_icon(self, icon: pystray.Icon):
+        """Применение текущего состояния к иконке, подсказке и меню (вызывать под _lock)."""
+        state = (
+            self.current_percentage,
+            self.is_charging,
+            self.is_connected,
+            self.is_sleeping,
+        )
+        new_img = create_battery_image(
+            self.current_percentage, self.is_charging, self.is_connected
+        )
+        icon.icon = new_img
+        icon.title = self._build_title()
+        icon.menu = self._build_menu()
+        self._last_rendered_state = state
+
+    def _on_setup(self, icon: pystray.Icon):
+        """
+        Вызывается pystray сразу после инициализации Win32-окна трея.
+        Гарантирует, что даже если первый опрос завершился раньше старта трея,
+        актуальные проценты появятся сразу без гонки потоков.
+        """
+        with self._lock:
+            self._apply_to_icon(icon)
+            icon.visible = True
+            self._ready = True
+
     def update_status(
         self,
         percentage: int,
         is_charging: bool,
         is_connected: bool,
+        is_sleeping: bool = False,
     ):
         """Обновление иконки, подсказки и меню в трее."""
-        self.current_percentage = percentage
-        self.is_charging = is_charging
-        self.is_connected = is_connected
+        with self._lock:
+            self.current_percentage = percentage
+            self.is_charging = is_charging
+            self.is_connected = is_connected
+            self.is_sleeping = is_sleeping
 
-        if not self.icon:
-            return
+            if not self.icon or not self._ready:
+                return
 
-        # Обновляем картинку значка
-        new_img = create_battery_image(percentage, is_charging, is_connected)
-        self.icon.icon = new_img
+            state = (percentage, is_charging, is_connected, is_sleeping)
+            if state == self._last_rendered_state:
+                return
 
-        # Обновляем всплывающую подсказку (tooltip при наведении)
-        if is_connected:
-            charge_str = " (Заряжается)" if is_charging else ""
-            self.icon.title = f"Delux M800 Ultra: {percentage}%{charge_str}"
-        else:
-            self.icon.title = "Delux M800 Ultra: Не подключено"
-
-        # Обновляем меню
-        self.icon.menu = self._build_menu()
+            self._apply_to_icon(self.icon)
 
     def start(self):
         """Запуск иконки в трее."""
-        initial_img = create_battery_image(
-            self.current_percentage, self.is_charging, self.is_connected
-        )
-        title = (
-            f"Delux M800 Ultra: {self.current_percentage}%"
-            if self.is_connected
-            else "Delux M800 Ultra Battery Monitor"
-        )
-        self.icon = pystray.Icon(
-            name="DeluxBatteryMonitor",
-            icon=initial_img,
-            title=title,
-            menu=self._build_menu(),
-        )
-        self.icon.run()
+        with self._lock:
+            initial_img = create_battery_image(
+                self.current_percentage, self.is_charging, self.is_connected
+            )
+            self.icon = pystray.Icon(
+                name="DeluxBatteryMonitor",
+                icon=initial_img,
+                title=self._build_title(),
+                menu=self._build_menu(),
+            )
+        self.icon.run(setup=self._on_setup)
 
     def stop(self):
         """Остановка и скрытие иконки из трея."""
-        if self.icon:
-            self.icon.stop()
+        with self._lock:
+            self._ready = False
+            icon = self.icon
+        if icon:
+            icon.stop()
 
 
 if __name__ == "__main__":

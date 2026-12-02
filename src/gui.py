@@ -450,6 +450,7 @@ class MainWindow(ctk.CTk):
         pct = status.percentage
         is_chg = status.is_charging
         is_conn = status.is_connected
+        is_sleeping = getattr(status, "is_sleeping", False)
 
         # Дата/время обновления
         now_str = datetime.now().strftime("%H:%M:%S")
@@ -470,10 +471,20 @@ class MainWindow(ctk.CTk):
             self.progress_bar.configure(progress_color="#57606f")
             return
 
-        # Подключено
-        self.badge_label.configure(
-            text="● Подключено (2.4G Mode)", text_color="#50e45f"
-        )
+        # Подключено / Спящий режим
+        if is_sleeping:
+            self.badge_label.configure(
+                text="◐ Мышь спит (последний заряд)", text_color="#fbc531"
+            )
+        elif is_chg or not status.is_wireless:
+            self.badge_label.configure(
+                text="● Подключено (Кабель USB)", text_color="#00d2d3"
+            )
+        else:
+            self.badge_label.configure(
+                text="● Подключено (2.4G Mode)", text_color="#50e45f"
+            )
+
         self.percent_label.configure(text=f"{pct}%")
         self.progress_bar.set(pct / 100.0)
 

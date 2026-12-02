@@ -2,10 +2,8 @@
 Главный контроллер приложения: координация фонового потока, трея и GUI.
 """
 
-import os
 import sys
 import threading
-import time
 from typing import Optional
 
 from .battery_reader import BatteryStatus, DeluxBatteryReader
@@ -80,44 +78,58 @@ class DeluxBatteryApp:
         """Обновление статуса автозапуска."""
         pass
 
-    def toggle_autostart(self):
-        """Переключение автозапуска из меню трея."""
-        current = self.config_manager.is_autostart_enabled()
-        self.config_manager.set_autostart(not current)
-        # Обновляем переключатель в GUI
+    def _sync_autostart_switch(self, enabled: bool):
+        """Обновление переключателя автозапуска в главном потоке GUI."""
         if self.gui.autostart_switch:
-            if not current:
+            if enabled:
                 self.gui.autostart_switch.select()
             else:
                 self.gui.autostart_switch.deselect()
 
+    def toggle_autostart(self):
+        """Переключение автозапуска из меню трея."""
+        new_state = not self.config_manager.is_autostart_enabled()
+        self.config_manager.set_autostart(new_state)
+        try:
+            self.gui.after(0, lambda s=new_state: self._sync_autostart_switch(s))
+        except Exception:
+            pass
+
     def show_gui(self):
         """Показ окна настроек из трея."""
         # CustomTkinter требует вызова методов окна из главного потока
-        self.gui.after(0, self.gui.show_window)
+        try:
+            self.gui.after(0, self.gui.show_window)
+        except Exception:
+            pass
 
     def _polling_loop(self):
         """Фоновый цикл опроса батареи мыши."""
         while self._running:
-            status = None
+            self._refresh_event.clear()
+            status: Optional[BatteryStatus] = None
             try:
                 status = self.reader.read_battery_status()
 
-                # Обновление GUI
-                self.gui.after(0, lambda s=status: self.gui.update_battery_status(s))
-
-                # Обновление трея
+                # Обновление трея (выполняем первым, независимо от состояния GUI)
                 self.tray.update_status(
                     percentage=status.percentage,
                     is_charging=status.is_charging,
                     is_connected=status.is_connected,
+                    is_sleeping=status.is_sleeping,
                 )
 
-                # Проверка порогов и отправка уведомлений
+                # Обновление GUI
+                try:
+                    self.gui.after(0, lambda s=status: self.gui.update_battery_status(s))
+                except Exception:
+                    pass
+
+                # Проверка порогов и отправка уведомлений (только на живых данных)
                 self.notifier.check_and_notify(
                     percentage=status.percentage,
                     is_charging=status.is_charging,
-                    is_connected=status.is_connected,
+                    is_connected=status.is_connected and not status.is_sleeping,
                     low_threshold=self.config.low_battery_threshold,
                     critical_threshold=self.config.critical_battery_threshold,
                     cooldown_minutes=self.config.notification_cooldown_minutes,
@@ -130,24 +142,31 @@ class DeluxBatteryApp:
             except Exception as e:
                 print(f"[App] Ошибка в цикле опроса: {e}")
 
-            # Ожидание следующего интервала или принудительного обновления:
-            # Если мышь не подключена или процент 0 (при старте ПК или мышь уснула),
-            # опрашиваем с коротким интервалом (2 сек), чтобы моментально подхватить заряд.
-            if status and status.is_connected and status.percentage > 0:
-                interval = max(5, self.config.poll_interval_seconds)
+            # Определение интервала до следующего опроса
+            if not status or not status.is_connected or status.percentage <= 0:
+                # Старт ПК или отключение: быстрый опрос, чтобы сразу подхватить мышь
+                interval = 1.5
+            elif self.reader.needs_fast_recheck:
+                # Подтверждение резкого скачка или начало спада после отключения зарядки
+                interval = 3.0
+            elif status.is_sleeping:
+                # Мышь спит: аккуратно проверяем пробуждение каждые 5 секунд
+                interval = 5.0
+            elif self.reader.in_post_charge_window:
+                # Первые минуты после снятия с зарядки: следим за устаканиванием напряжения
+                interval = min(15.0, float(max(5, self.config.poll_interval_seconds)))
             else:
-                interval = 2
+                interval = float(max(5, self.config.poll_interval_seconds))
 
             self._refresh_event.wait(timeout=interval)
-            self._refresh_event.clear()
 
     def run(self):
         """Запуск приложения."""
-        # 1. Запуск фонового потока опроса
-        self._poll_thread = threading.Thread(
-            target=self._polling_loop, daemon=True, name="BatteryPoller"
-        )
-        self._poll_thread.start()
+        # 1. Управление видимостью окна до запуска потоков
+        if self.start_minimized:
+            self.gui.withdraw()
+        else:
+            self.gui.show_window()
 
         # 2. Запуск системного трея в отдельном потоке
         self._tray_thread = threading.Thread(
@@ -155,16 +174,13 @@ class DeluxBatteryApp:
         )
         self._tray_thread.start()
 
-        # 3. Начальный опрос
-        self.trigger_refresh()
+        # 3. Запуск фонового потока опроса (первый опрос идет сразу)
+        self._poll_thread = threading.Thread(
+            target=self._polling_loop, daemon=True, name="BatteryPoller"
+        )
+        self._poll_thread.start()
 
-        # 4. Управление видимостью окна
-        if self.start_minimized:
-            self.gui.withdraw()
-        else:
-            self.gui.show_window()
-
-        # 5. Запуск главного цикла GUI (в главном потоке)
+        # 4. Запуск главного цикла GUI (в главном потоке)
         try:
             self.gui.mainloop()
         except KeyboardInterrupt:
