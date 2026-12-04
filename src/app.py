@@ -31,6 +31,7 @@ class DeluxBatteryApp:
 
         # Потоки и события
         self._running = True
+        self._force_refresh = False
         self._refresh_event = threading.Event()
         self._poll_thread: Optional[threading.Thread] = None
         self._tray_thread: Optional[threading.Thread] = None
@@ -58,6 +59,7 @@ class DeluxBatteryApp:
 
     def trigger_refresh(self):
         """Немедленный опрос батареи."""
+        self._force_refresh = True
         self._refresh_event.set()
 
     def trigger_test_notification(self):
@@ -107,9 +109,11 @@ class DeluxBatteryApp:
         """Фоновый цикл опроса батареи мыши."""
         while self._running:
             self._refresh_event.clear()
+            force = self._force_refresh
+            self._force_refresh = False
             status: Optional[BatteryStatus] = None
             try:
-                status = self.reader.read_battery_status()
+                status = self.reader.read_battery_status(force=force)
 
                 # Обновление трея (выполняем первым, независимо от состояния GUI)
                 self.tray.update_status(

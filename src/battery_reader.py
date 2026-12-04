@@ -45,7 +45,9 @@ class DeluxBatteryReader:
         self._last_status: Optional[BatteryStatus] = None
         self._last_live_time: float = 0.0
         self._was_charging: Optional[bool] = None
+        self._was_sleeping_or_offline: bool = False
         self._post_charge_until: float = 0.0
+        self._settle_until: float = time.time() + 45.0
 
         # Буфер для подавления кратковременного дребезга (просадка напряжения под нагрузкой / отскок в простое)
         self._up_streak: int = 0
@@ -224,13 +226,23 @@ class DeluxBatteryReader:
         self._recent_raw.clear()
         self.needs_fast_recheck = False
 
-    def _apply_smoothing(self, raw_pct: int, is_charging: bool, now: float) -> int:
+    def _apply_smoothing(
+        self, raw_pct: int, is_charging: bool, now: float, force: bool = False
+    ) -> int:
         """
         Умное сглаживание скачков процента заряда.
         Убирает колебания от просадки/восстановления напряжения Li-Po батареи под нагрузкой
         и корректно отслеживает спад напряжения после отключения зарядки.
         """
         self.needs_fast_recheck = False
+
+        # Если был реальный перерыв (сон ПК > 15 мин, либо мышь выходила из сна/отключения)
+        if self._was_sleeping_or_offline or (
+            self._last_live_time > 0 and (now - self._last_live_time) > 900.0
+        ):
+            self._reset_smoothing()
+            self._settle_until = now + 45.0
+            self._was_sleeping_or_offline = False
 
         # Смена состояния зарядки (подключили или отключили кабель)
         if self._was_charging is not None and self._was_charging != is_charging:
@@ -242,8 +254,11 @@ class DeluxBatteryReader:
 
         self._was_charging = is_charging
 
-        # Первый замер или активная зарядка — показываем реальное значение без сдерживания
-        if self._last_status is None or is_charging:
+        # Ручное обновление, первый замер или активная зарядка — показываем живое значение сразу
+        if force or self._last_status is None or is_charging:
+            self._up_streak = 0
+            self._down_streak = 0
+            self._pending_pct = None
             self._recent_raw.append(raw_pct)
             return raw_pct
 
@@ -270,13 +285,17 @@ class DeluxBatteryReader:
             return prev_pct
 
         if diff > 0:
-            # При работе от батареи заряд не может сам расти на пару процентов:
-            # это отскок напряжения (recovery), когда мышь перестали двигать.
             self._down_streak = 0
             self._up_streak += 1
-            if diff > 10:
-                # Сильный скачок вверх (например, зарядили мышь от розетки/адаптера)
-                # Подтверждаем за 2 опроса (через 3 сек).
+            # В первые 45 сек после запуска/пробуждения напряжение может чуть подняться и устаканиться
+            if now < self._settle_until and diff <= 5:
+                self._up_streak = 0
+                self._pending_pct = None
+                return raw_pct
+
+            if diff >= 3:
+                # Заметный рост >= 3% (восстановление после нагрузки или внешняя зарядка):
+                # подтверждаем за 2 опроса (через 3 сек), а не держим минутами.
                 if self._up_streak >= 2:
                     self._up_streak = 0
                     self._pending_pct = None
@@ -284,8 +303,8 @@ class DeluxBatteryReader:
                 self.needs_fast_recheck = True
                 return prev_pct
             else:
-                # Мелкий рост +1..10%: игнорируем, если не держится минимум 4 опроса подряд
-                if self._up_streak >= 4:
+                # Мелкий рост +1..2%: защищает от мигания 81->82->81, принимаем если держится 2 опроса
+                if self._up_streak >= 2:
                     self._up_streak = 0
                     return raw_pct
                 return prev_pct
@@ -380,7 +399,7 @@ class DeluxBatteryReader:
         return None
 
     def read_battery_status(
-        self, timeout_ms: int = 500, retries: int = 2
+        self, timeout_ms: int = 500, retries: int = 2, force: bool = False
     ) -> BatteryStatus:
         """
         Опрос мыши и получение текущего процента заряда и статуса.
@@ -392,6 +411,7 @@ class DeluxBatteryReader:
 
         if not device_paths:
             self.needs_fast_recheck = False
+            self._was_sleeping_or_offline = True
             return BatteryStatus(
                 percentage=(self._last_status.percentage if self._last_status else 0),
                 is_charging=False,
@@ -415,7 +435,9 @@ class DeluxBatteryReader:
 
             if result is not None:
                 raw_pct, is_charging, is_wireless, raw_resp = result
-                smoothed_pct = self._apply_smoothing(raw_pct, is_charging, now)
+                smoothed_pct = self._apply_smoothing(
+                    raw_pct, is_charging, now, force=force
+                )
                 self._last_live_time = now
                 self._last_status = BatteryStatus(
                     percentage=smoothed_pct,
@@ -430,6 +452,7 @@ class DeluxBatteryReader:
 
         # Приемник подключен, но мышь сейчас спит / не отвечает
         self.needs_fast_recheck = False
+        self._was_sleeping_or_offline = True
         if self._last_status and (now - self._last_live_time) < self.SLEEP_GRACE_SECONDS:
             return BatteryStatus(
                 percentage=self._last_status.percentage,
